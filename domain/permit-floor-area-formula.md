@@ -466,7 +466,14 @@ Area 已有存放計算式的文字參數時，用 `formulaParameter` 指定名�
 
 
 1. **（已驗證，見上）怎麼收集面積邊界線**：用 `CurveElementType.AreaSeparation`（類別 `<Area Boundary>`）。以下是設計時的查證紀錄：查到的資訊只有兩點：`CurveElementType` 列舉有 `AreaSeparation` 一項（[Autodesk 文件](https://help.autodesk.com/cloudhelp/2026/ENU/Revit-API-MainReference/files/html/bb7da2a1-6a68-df2a-aacb-1d90c8a0f5b7.htm)）；以 `CurveElement` 類別篩選會混進填滿區域的邊界曲線（[論壇討論](https://forums.autodesk.com/t5/revit-api-forum/curveelement-filledregion-question/m-p/7402011)）。**程式實際用的是 `OST_AreaSchemeLines` 類別篩選，結果與上面一致；是否受視圖與面積方案限制，沒有另外驗證。**
-2. **Revit 自己容許多大的缺口**：缺口 1、5、20、100 mm 時，Revit 是否仍算出面積、算出的形狀是否正確。結果決定 `gap` 的門檻是否有意義，以及要不要把某些缺口升級。
+2. **（已實測，Revit 2025.5 單一版本、單一測試模型，2026-12-13）Revit 自己容許多大的缺口**：
+   - 10 m 方框一邊中段留缺口 0、0.5、1、5、20、100、300 mm：提交後面積都是完整的 100 m²，`GetBoundarySegments(Center)` 為 1 個封閉迴圈，**沒有任何失敗訊息**；1000 mm 時面積 0，提交出現 `RoomNotEnclosed`（警告）。臨界值在 300～1000 mm 之間，未量到。
+   - 轉角越出 1、5 mm：正常。**T 形接合的隔間線兩端越出 1、5 mm：Revit 忽略這條線、不分割，也沒有任何警告**；端點恰好落在邊上才會分割。
+   - API 建立的面積邊界線不會被 Revit 自動修剪、接合或補線。
+   - 重疊的線只出現 `CurvesOverlap` 警告，不會擋住 `NewArea`。
+   - `NewArea` 圍不出區域時不丟例外，回傳面積 0 的 Area；**交易內讀到的面積一律是 0，要提交後才讀得到**。
+   - `ShortCurveTolerance` = 0.7804 mm，短於它的線在 `Line.CreateBound` 就被拒絕。
+   - **對本節門檻的意涵**：小缺口不會讓 Revit 算錯面積（直邊中段的情況；轉角缺口未測），但 T 形位置越出 1 mm 就會讓分割靜默失效。`gap` 列 stop、`stub` 列 note 的嚴重度可能需要調整（T 形位置的 `stub` 應考慮升為 stop）；**尚未改動**，待決定。
 3. **真案圖上的誤報與漏報**：用既有兩張圖（20 與 19 個 Area）各跑一次，看 note 有多少、哪些是設計如此，據此調整門檻。
 4. **邊界來自牆的情形**：面積邊界設為牆心或牆面時，`BoundarySegment` 的端點與面積邊界線的端點是否一致，兩者合併輸入時如何去重。
 5. **座標與單位**：Revit 內部單位 feet 轉 mm；弧的 `Sweep` 方向與正負號；專案座標與內部座標有旋轉時的處理。
