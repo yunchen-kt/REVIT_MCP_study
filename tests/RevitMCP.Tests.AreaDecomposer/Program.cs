@@ -1051,6 +1051,18 @@ namespace RevitMCP.Tests.Decomposer
             var stub = AreaLineCheck.Check(overshoot(20));
             Check("lines: 20 mm past the corner is a stub, not a stop", "stub:1,False,20.0", $"{LineCodes(overshoot(20))},{stub.HasStop},{stub.Issues[0].Measure:F1}");
             Check("lines: 150 mm past the corner is dangling", "dangling:1", LineCodes(overshoot(150)));
+            // T junction overshoot: Revit ignores the whole line (measured), so it is a stop; corner overshoots stay notes
+            Func<double, List<AreaLineCheck.Segment>> tee = e => new List<AreaLineCheck.Segment>(Ring("R", box)) { Seg("P", 5000, -e, 5000, 6000) };
+            var teeReport = AreaLineCheck.Check(tee(2));
+            Check("lines: T junction overshoot of 2 mm is a stop", "stub:1,True", $"{LineCodes(tee(2))},{teeReport.HasStop}");
+            Check("lines: T junction overshoot of 60 mm is a stop", "stub:1,True", $"{LineCodes(tee(60))},{AreaLineCheck.Check(tee(60)).HasStop}");
+            Check("lines: T junction overshoot message names the cause", true, teeReport.Issues[0].Message.Contains("T 形越出"));
+            Check("lines: one-sided corner overshoot stays a note", "stub:1,False", $"{LineCodes(overshoot(5))},{AreaLineCheck.Check(overshoot(5)).HasStop}");
+            Func<double, List<AreaLineCheck.Segment>> bothOver = e => new List<AreaLineCheck.Segment>
+            {
+                Seg("R1", -e, 0, 10000 + e, 0), Seg("R2", 10000, -e, 10000, 6000 + e), Seg("R3", 10000 + e, 6000, -e, 6000), Seg("R4", 0, 6000 + e, 0, -e)
+            };
+            Check("lines: corners where both lines overshoot stay notes", "True,False", $"{LineCodes(bothOver(5)).StartsWith("stub")},{AreaLineCheck.Check(bothOver(5)).HasStop}");
 
             // Overlaps and near-parallel lines
             var dup = new List<AreaLineCheck.Segment>(Ring("R", box)) { Seg("D", 0, 0, 10000, 0) };

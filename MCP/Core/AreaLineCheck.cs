@@ -200,19 +200,26 @@ namespace RevitMCP.Core
             double[] p = end == 0 ? s.Start : s.End, far = end == 0 ? s.End : s.Start;
             double best = double.PositiveInfinity;
             int target = -1;
+            double[] cross = null;
             for (int j = 0; j < segments.Count; j++)
             {
                 Segment t = segments[j];
                 if (j == index || t.IsArc) continue;
                 if (!Intersect(far, p, t.Start, t.End, o.TouchMm, out double[] x)) continue;
                 double stub = Dist(p, x);
-                if (stub > o.TouchMm && stub <= o.StubMaxMm && stub < best) { best = stub; target = j; }
+                if (stub > o.TouchMm && stub <= o.StubMaxMm && stub < best) { best = stub; target = j; cross = x; }
             }
             if (target < 0) return false;
+            // T 形越出：交點落在目標線中段（兩側都還有超過 StubMaxMm 的線），Revit 會忽略這條線的分割（實測，domain 10.10.5）；
+            // 轉角越出（交點在目標線端點附近）照舊只是提醒。
+            Segment tg = segments[target];
+            bool tee = Dist(cross, tg.Start) > o.StubMaxMm && Dist(cross, tg.End) > o.StubMaxMm;
             issue = new Issue
             {
-                Code = "stub", Severity = "note", Ids = { s.Id, segments[target].Id }, At = p, Measure = best,
-                Message = $"{s.Id} 的{EndName(end)}超出與 {segments[target].Id} 的交點 {F(best)} mm，留下一小段線頭。"
+                Code = "stub", Severity = tee ? "stop" : "note", Ids = { s.Id, tg.Id }, At = p, Measure = best,
+                Message = tee
+                    ? $"{s.Id} 的{EndName(end)}超出與 {tg.Id} 的交點 {F(best)} mm（T 形越出，Revit 會忽略這條線的分割）。"
+                    : $"{s.Id} 的{EndName(end)}超出與 {tg.Id} 的交點 {F(best)} mm，留下一小段線頭。"
             };
             return true;
         }
