@@ -132,7 +132,24 @@ namespace RevitMCP.Core
             /// <summary>整理座標時任一頂點在單一軸向的最大位移。</summary>
             public double MaxSnapMm;
             public string Error;
+            /// <summary>分區時被忽略的分區線與原因；不影響結果是否成立。</summary>
+            public List<string> Warnings = new List<string>();
+            /// <summary>分區後每一區各自的切塊方向（度），依計算式中的分區順序；沒有分區時為空。</summary>
+            public List<double> ZoneRotationsDeg = new List<double>();
         }
+
+        /// <summary>用人畫的分區線把一個 Area 切成幾區的結果。</summary>
+        internal sealed class ZoneSplit
+        {
+            /// <summary>各區的邊界；沒有可用的分區線時只有原本那一區。</summary>
+            public List<Boundary> Zones = new List<Boundary>();
+            public List<string> Warnings = new List<string>();
+            /// <summary>實際用來切分的分區線（輸入順序的索引，從 0 起）。</summary>
+            public List<int> UsedLines = new List<int>();
+        }
+
+        /// <summary>分區線端點離 Area 邊界在這個距離內，視為碰到邊界（mm）。</summary>
+        internal const double ZoneLineReachMm = 5;
 
         internal sealed class CoverageCheck
         {
@@ -210,6 +227,258 @@ namespace RevitMCP.Core
             }
             return result;
         }
+
+        #region 分區（人畫的分區線）
+
+        /// <summary>
+        /// 先用分區線把 Area 切成幾區，每區各自找方向、各自照 cutStyle 單向切，再合成一條計算式。
+        /// 塊的順序：各區的一般塊依分區順序（區的最高點由上到下、同高由左到右）排列，之後才是相加與相減的弓形。
+        /// 沒有可用的分區線時，結果與 Decompose 相同（另附被忽略的分區線警告）。
+        /// </summary>
+        internal static Decomposition DecomposeZones(Boundary boundary, IList<double[][]> lines, double snapMm, string cutStyle = "horizontal")
+        {
+            ZoneSplit split = SplitIntoZones(boundary, lines);
+            if (split.Zones.Count <= 1)
+            {
+                Decomposition single = Decompose(boundary, snapMm, cutStyle);
+                single.Warnings.AddRange(split.Warnings);
+                return single;
+            }
+
+            var zones = split.Zones
+                .Select(z => new { Zone = z, Outline = z.Outline[0] })
+                .OrderByDescending(z => Math.Round(z.Outline.Max(v => v[1]), 3))
+                .ThenBy(z => Math.Round(z.Outline.Min(v => v[0]), 3))
+                .ToList();
+            var result = new Decomposition { Warnings = split.Warnings };
+            var flat = new List<Piece>();
+            var added = new List<Piece>();
+            var subtracted = new List<Piece>();
+            var methods = new List<string>();
+            for (int i = 0; i < zones.Count; i++)
+            {
+                Decomposition part = Decompose(zones[i].Zone, snapMm, cutStyle);
+                if (part.Error != null)
+                {
+                    result.Error = $"分區 {i + 1}／{zones.Count}：{part.Error}";
+                    return result;
+                }
+                flat.AddRange(part.Pieces.Where(p => !p.IsSegment));
+                added.AddRange(part.Pieces.Where(p => p.IsSegment && !p.Subtract));
+                subtracted.AddRange(part.Pieces.Where(p => p.IsSegment && p.Subtract));
+                methods.Add(part.Method);
+                result.ZoneRotationsDeg.Add(part.RotationDeg);
+                result.MaxSnapMm = Math.Max(result.MaxSnapMm, part.MaxSnapMm);
+            }
+            result.Pieces = flat.Concat(added).Concat(subtracted).ToList();
+            result.Method = $"zones({zones.Count}):" + string.Join("|", methods);
+            result.RotationDeg = result.ZoneRotationsDeg[0];
+
+            // 各區自己的覆蓋檢查都過了，這裡再對整個 Area 量一次，抓分區本身的錯（漏區、重疊的區）。
+            // 容許量同 DecomposeArcs：浮點誤差加上整理座標可能造成的位移。
+            double tolerance = CoverageToleranceM2 + boundary.LengthMm * result.MaxSnapMm / Mm2PerM2;
+            CoverageCheck whole = CheckCoverage(boundary.Chords, flat);
+            if (whole.OutsideM2 > tolerance || whole.OverlapM2 > tolerance || Math.Abs(whole.GapM2) > tolerance)
+                result.Error = $"分區後各塊與原本的範圍不符（超出 {whole.OutsideM2:0.####}、重疊 {whole.OverlapM2:0.####}、漏縫 {whole.GapM2:0.####} m²）。";
+            else if (Math.Abs(result.Pieces.Sum(ExactAreaMm2) / Mm2PerM2 - boundary.NetAreaM2) > tolerance)
+                result.Error = "分區後弓形與其餘各塊加減後不等於原本的面積。";
+            return result;
+        }
+
+        /// <summary>
+        /// 用分區線（每條 [起點, 終點]，mm）把 Area 切成幾區。只用「整條穿過 Area」的線；
+        /// 以下情形這條線在這個 Area 不使用，原因列在 Warnings：
+        /// 有一端停在 Area 內（沒切穿）、碰到圓弧、碰到內環。完全在 Area 外或沿著邊界的線直接略過，不警告。
+        /// 端點離邊界 ZoneLineReachMm 以內視為碰到。內環整個歸入包含它的那一區。
+        /// </summary>
+        internal static ZoneSplit SplitIntoZones(Boundary boundary, IList<double[][]> lines)
+        {
+            var result = new ZoneSplit();
+            int outer = Enumerable.Range(0, boundary.Loops.Count).OrderByDescending(i => Math.Abs(SignedLoopArea(boundary.Loops[i]))).First();
+            List<List<double[]>> region = boundary.Outline;
+            var zones = new List<List<Edge>> { boundary.Loops[outer].ToList() };
+
+            for (int k = 0; k < (lines?.Count ?? 0); k++)
+            {
+                double[][] line = Extend(lines[k], ZoneLineReachMm);
+                if (line == null) continue;
+                string label = $"第 {k + 1} 條分區線";
+
+                bool touchesArc = boundary.Loops.SelectMany(l => l).Any(e => e.IsArc && ArcHits(line, e).Any());
+                List<double> all = boundary.Loops.SelectMany(l => l).Where(e => !e.IsArc).SelectMany(e => LineHits(line, e)).ToList();
+                List<double[]> inside = InsideIntervals(line, all, region);
+                if (inside.Count == 0) continue;
+                if (touchesArc)
+                {
+                    result.Warnings.Add($"{label}碰到圓弧，目前不支援，這條線在此區域不使用。");
+                    continue;
+                }
+                bool touchesHole = boundary.Loops.Where((l, i) => i != outer).SelectMany(l => l).Any(e => LineHits(line, e).Any());
+                if (touchesHole)
+                {
+                    result.Warnings.Add($"{label}碰到內環（中庭、天井等），目前不支援，這條線在此區域不使用。");
+                    continue;
+                }
+                if (inside.Any(iv => iv[0] <= 1e-12 || iv[1] >= 1 - 1e-12))
+                {
+                    result.Warnings.Add($"{label}有一端停在區域內，沒有切穿，這條線在此區域不使用。");
+                    continue;
+                }
+
+                result.UsedLines.Add(k);
+                // 每切一刀區的數量就變了，重新找下一段完整穿過某一區的線段
+                for (bool changed = true; changed;)
+                {
+                    changed = false;
+                    for (int z = 0; z < zones.Count && !changed; z++)
+                    {
+                        List<double> hits = zones[z].SelectMany(e => LineHits(line, e)).ToList();
+                        double[] chord = InsideIntervals(line, hits, new List<List<double[]>> { zones[z].Select(e => e.Start).ToList() }).FirstOrDefault();
+                        if (chord == null) continue;
+                        List<List<Edge>> parts = SplitLoop(zones[z], PointAt(line, chord[0]), PointAt(line, chord[1]));
+                        zones.RemoveAt(z);
+                        zones.AddRange(parts);
+                        changed = true;
+                    }
+                }
+            }
+
+            foreach (List<Edge> zone in zones)
+            {
+                var b = new Boundary();
+                b.Loops.Add(zone);
+                result.Zones.Add(b);
+            }
+            for (int i = 0; i < boundary.Loops.Count; i++)
+            {
+                if (i == outer) continue;
+                double[] probe = boundary.Loops[i][0].Start;
+                Boundary owner = result.Zones.FirstOrDefault(b => Contains(b.Outline, probe[0], probe[1]))
+                    ?? result.Zones.OrderBy(b => b.Outline[0].Min(v => Length(v, probe))).First();
+                owner.Loops.Add(boundary.Loops[i]);
+            }
+            return result;
+        }
+
+        private static double[] PointAt(double[][] line, double t) =>
+            new[] { line[0][0] + (line[1][0] - line[0][0]) * t, line[0][1] + (line[1][1] - line[0][1]) * t };
+
+        private static double[][] Extend(double[][] line, double reach)
+        {
+            if (line == null || line.Length < 2) return null;
+            double length = Length(line[0], line[1]);
+            if (length <= Eps) return null;
+            double dx = (line[1][0] - line[0][0]) / length * reach, dy = (line[1][1] - line[0][1]) / length * reach;
+            return new[] { new[] { line[0][0] - dx, line[0][1] - dy }, new[] { line[1][0] + dx, line[1][1] + dy } };
+        }
+
+        /// <summary>線段與一條直線邊的交點，以線段上的參數 t（0～1）表示。平行或重合時沒有交點。</summary>
+        private static IEnumerable<double> LineHits(double[][] line, Edge edge)
+        {
+            if (edge.IsArc) yield break;
+            double dx = line[1][0] - line[0][0], dy = line[1][1] - line[0][1];
+            double ex = edge.End[0] - edge.Start[0], ey = edge.End[1] - edge.Start[1];
+            double denom = dx * ey - dy * ex;
+            if (Math.Abs(denom) <= 1e-12 * Math.Sqrt(dx * dx + dy * dy) * Math.Sqrt(ex * ex + ey * ey)) yield break;
+            double ax = edge.Start[0] - line[0][0], ay = edge.Start[1] - line[0][1];
+            double t = (ax * ey - ay * ex) / denom, u = (ax * dy - ay * dx) / denom;
+            if (t >= -1e-12 && t <= 1 + 1e-12 && u >= -1e-9 && u <= 1 + 1e-9) yield return Math.Min(1, Math.Max(0, t));
+        }
+
+        /// <summary>線段與一段圓弧的交點（參數 t）。</summary>
+        private static IEnumerable<double> ArcHits(double[][] line, Edge arc)
+        {
+            double dx = line[1][0] - line[0][0], dy = line[1][1] - line[0][1];
+            double fx = line[0][0] - arc.Center[0], fy = line[0][1] - arc.Center[1];
+            double a = dx * dx + dy * dy, b = 2 * (fx * dx + fy * dy), c = fx * fx + fy * fy - arc.Radius * arc.Radius;
+            double disc = b * b - 4 * a * c;
+            if (a <= Eps || disc < 0) yield break;
+            foreach (double t in new[] { (-b - Math.Sqrt(disc)) / (2 * a), (-b + Math.Sqrt(disc)) / (2 * a) })
+            {
+                if (t < 0 || t > 1) continue;
+                double[] p = PointAt(line, t);
+                double sx = arc.Start[0] - arc.Center[0], sy = arc.Start[1] - arc.Center[1];
+                double px = p[0] - arc.Center[0], py = p[1] - arc.Center[1];
+                double turn = Math.Atan2(sx * py - sy * px, sx * px + sy * py);
+                if (arc.Sweep > 0 && turn < -1e-9) turn += 2 * Math.PI;
+                if (arc.Sweep < 0 && turn > 1e-9) turn -= 2 * Math.PI;
+                if (Math.Abs(turn) <= Math.Abs(arc.Sweep) + 1e-9) yield return t;
+            }
+        }
+
+        /// <summary>
+        /// 線段被交點分成幾段後，中點確實在範圍內（離邊界超過 0.01 mm）的那幾段，各為 [t0, t1]。
+        /// 第一段從 0 起、最後一段到 1 止，所以「t0 = 0 或 t1 = 1 且在範圍內」就是有一端停在範圍內。
+        /// </summary>
+        private static List<double[]> InsideIntervals(double[][] line, List<double> hits, List<List<double[]>> region)
+        {
+            var ts = new List<double> { 0 };
+            double length = Length(line[0], line[1]);
+            foreach (double t in hits.Concat(new[] { 1.0 }).OrderBy(t => t))
+                if ((t - ts[ts.Count - 1]) * length > 0.01) ts.Add(t);
+                else if (t == 1.0) ts[ts.Count - 1] = 1.0;
+            var inside = new List<double[]>();
+            for (int i = 0; i + 1 < ts.Count; i++)
+            {
+                double[] mid = PointAt(line, (ts[i] + ts[i + 1]) / 2);
+                if (Contains(region, mid[0], mid[1]) && DistanceToLoops(region, mid) > 0.01)
+                    inside.Add(new[] { ts[i], ts[i + 1] });
+            }
+            return inside;
+        }
+
+        private static double DistanceToLoops(List<List<double[]>> loops, double[] p)
+        {
+            double best = double.MaxValue;
+            foreach (var loop in loops)
+                for (int i = 0; i < loop.Count; i++)
+                {
+                    double[] a = loop[i], b = loop[(i + 1) % loop.Count];
+                    double ex = b[0] - a[0], ey = b[1] - a[1], len2 = ex * ex + ey * ey;
+                    double u = len2 <= 0 ? 0 : Math.Max(0, Math.Min(1, ((p[0] - a[0]) * ex + (p[1] - a[1]) * ey) / len2));
+                    best = Math.Min(best, Length(p, new[] { a[0] + u * ex, a[1] + u * ey }));
+                }
+            return best;
+        }
+
+        /// <summary>沿 P→Q 這條穿過內部的線把一個環切成兩個環。P、Q 都在環的直線邊上。</summary>
+        private static List<List<Edge>> SplitLoop(List<Edge> loop, double[] p, double[] q)
+        {
+            List<Edge> edges = InsertVertex(InsertVertex(loop, p), q);
+            int ip = edges.FindIndex(e => Length(e.Start, p) <= 1e-6);
+            int iq = edges.FindIndex(e => Length(e.Start, q) <= 1e-6);
+            Func<int, int, List<Edge>> run = (from, to) =>
+            {
+                var part = new List<Edge>();
+                for (int i = from; i != to; i = (i + 1) % edges.Count) part.Add(edges[i]);
+                return part;
+            };
+            List<Edge> first = run(ip, iq), second = run(iq, ip);
+            first.Add(new Edge { Start = edges[iq].Start, End = edges[ip].Start });
+            second.Add(new Edge { Start = edges[ip].Start, End = edges[iq].Start });
+            return new List<List<Edge>> { first, second };
+        }
+
+        /// <summary>點落在某條直線邊上就在那裡斷開；已是頂點時不變。回傳的環仍從原本的起點開始。</summary>
+        private static List<Edge> InsertVertex(List<Edge> loop, double[] p)
+        {
+            if (loop.Any(e => Length(e.Start, p) <= 1e-6)) return loop;
+            int best = -1;
+            double bestDistance = double.MaxValue;
+            for (int i = 0; i < loop.Count; i++)
+            {
+                if (loop[i].IsArc) continue;
+                double d = DistanceToLoops(new List<List<double[]>> { new List<double[]> { loop[i].Start, loop[i].End } }, p);
+                if (d < bestDistance) { bestDistance = d; best = i; }
+            }
+            if (Length(loop[best].End, p) <= 1e-6) return loop;
+            var result = loop.ToList();
+            result[best] = new Edge { Start = loop[best].Start, End = p };
+            result.Insert(best + 1, new Edge { Start = p, End = loop[best].End });
+            return result;
+        }
+
+        #endregion
 
         /// <summary>
         /// 可能是邊界線沒對齊的最窄寬度（mm）。弓形與貼著弦的三角形本來就會很細，不算；沒有其他塊時回傳 null。

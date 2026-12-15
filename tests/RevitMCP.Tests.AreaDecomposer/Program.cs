@@ -36,6 +36,7 @@ namespace RevitMCP.Tests.Decomposer
             Dimensions();
             LineChecks();
             LineFixes();
+            Zones();
             Console.WriteLine($"[harness] {_checks - _failures}/{_checks} checks passed");
             return _failures == 0 ? 0 : 1;
         }
@@ -108,6 +109,110 @@ namespace RevitMCP.Tests.Decomposer
                     Check($"start vertex {k}", text, AreaDecomposer.BuildFormula(Split(Loops(shifted)).Pieces, 3, 2).Text);
                 }
             }
+        }
+
+        private static double[][] Seg(double x0, double y0, double x1, double y1) => new[] { new[] { x0, y0 }, new[] { x1, y1 } };
+
+        /// <summary>
+        /// Zone lines drawn by a person: each zone is cut on its own axis.
+        /// Shape: a 20 x 10 m block with a 15 x 12 m wing turned 35 degrees, joined along the wing's left side.
+        /// </summary>
+        private static void Zones()
+        {
+            double c = Math.Cos(35 * Math.PI / 180), s = Math.Sin(35 * Math.PI / 180);
+            double[] b = { 20000, 4000 };
+            double[] c1 = { b[0] + 15000 * c, b[1] + 15000 * s };
+            double[] c2 = { c1[0] - 12000 * s, c1[1] + 12000 * c };
+            double[] c3 = { b[0] - 12000 * s, b[1] + 12000 * c };
+            double[] e = { b[0] - 6000 * s / c, 10000 };
+            List<double[]> wing = new List<double[]> { new[] { 0.0, 0 }, new[] { 20000.0, 0 }, b, c1, c2, c3, e, new[] { 0.0, 10000 } };
+            AreaDecomposer.Boundary area = AreaDecomposer.Boundary.FromPolygons(Loops(wing));
+            // Extend the split a little past the boundary on both ends, as a person would draw it.
+            double[][] along = Seg(e[0] - 200 * s, e[1] + 200 * c, b[0] + 200 * s, b[1] - 200 * c);
+
+            AreaDecomposer.Decomposition plain = AreaDecomposer.Decompose(area, 1, "horizontal");
+            AreaDecomposer.Decomposition zoned = AreaDecomposer.DecomposeZones(area, new[] { along }, 1, "horizontal");
+            Check("wing: zoned has no error", null, zoned.Error);
+            Check("wing: two zones", 2, zoned.ZoneRotationsDeg.Count);
+            Check("wing: wing zone first, on its own axis", "35.0,0.0", string.Join(",", zoned.ZoneRotationsDeg.Select(d => d.ToString("0.0", System.Globalization.CultureInfo.InvariantCulture))));
+            Check("wing: block 2R1T + wing 1R", "3R1T", Shapes(zoned));
+            Check("wing: fewer pieces than one direction", true, zoned.Pieces.Count < plain.Pieces.Count);
+            Check("wing: covers the area", true, AreaDecomposer.CheckCoverage(Loops(wing), zoned.Pieces).Ok);
+            Check("wing: no warnings", 0, zoned.Warnings.Count);
+            AreaDecomposer.Decomposition trapezoids = AreaDecomposer.DecomposeZones(area, new[] { along }, 1, "trapezoid");
+            Check("wing: trapezoid style has no error", null, trapezoids.Error);
+            Check("wing: trapezoid style covers the area", true, AreaDecomposer.CheckCoverage(Loops(wing), trapezoids.Pieces).Ok);
+
+            string text = AreaDecomposer.BuildFormula(zoned.Pieces, 3, 2).Text;
+            for (int k = 1; k < wing.Count; k++)
+            {
+                var shifted = wing.Skip(k).Concat(wing.Take(k)).ToList();
+                var d = AreaDecomposer.DecomposeZones(AreaDecomposer.Boundary.FromPolygons(Loops(shifted)), new[] { along }, 1, "horizontal");
+                Check($"wing: start vertex {k}", text, AreaDecomposer.BuildFormula(d.Pieces, 3, 2).Text);
+            }
+            var reversed = AreaDecomposer.DecomposeZones(area, new[] { Seg(along[1][0], along[1][1], along[0][0], along[0][1]) }, 1, "horizontal");
+            Check("wing: line direction does not matter", text, AreaDecomposer.BuildFormula(reversed.Pieces, 3, 2).Text);
+
+            // A line that stops inside the area is not used: the result is exactly the single-direction one.
+            double[][] half = Seg(along[0][0], along[0][1], (e[0] + b[0]) / 2, (e[1] + b[1]) / 2);
+            var stopped = AreaDecomposer.DecomposeZones(area, new[] { half }, 1, "horizontal");
+            Check("stops inside: one warning", 1, stopped.Warnings.Count);
+            Check("stops inside: same as no line", AreaDecomposer.BuildFormula(plain.Pieces, 3, 2).Text, AreaDecomposer.BuildFormula(stopped.Pieces, 3, 2).Text);
+            Check("stops inside: no zones", 0, stopped.ZoneRotationsDeg.Count);
+
+            // Endpoints within ZoneLineReachMm of the boundary count as touching it.
+            double[][] near = Seg(e[0] + 3 * s, e[1] - 3 * c, b[0] - 3 * s, b[1] + 3 * c);
+            double[][] shortLine = Seg(e[0] + 8 * s, e[1] - 8 * c, b[0] - 8 * s, b[1] + 8 * c);
+            Check("3 mm short: still used", 2, AreaDecomposer.SplitIntoZones(area, new[] { near }).Zones.Count);
+            Check("8 mm short: not used", 1, AreaDecomposer.SplitIntoZones(area, new[] { shortLine }).Zones.Count);
+            Check("8 mm short: warned", 1, AreaDecomposer.SplitIntoZones(area, new[] { shortLine }).Warnings.Count);
+
+            // Outside the area, or lying on its boundary: ignored without a warning.
+            var outside = AreaDecomposer.SplitIntoZones(area, new[] { Seg(-5000, -5000, -1000, -1000), Seg(-100, 0, 20100, 0) });
+            Check("outside / on boundary: one zone", 1, outside.Zones.Count);
+            Check("outside / on boundary: no warning", 0, outside.Warnings.Count);
+
+            // One line drawn across two neighbouring Areas splits both.
+            var left = AreaDecomposer.Boundary.FromPolygons(Loops(L(0, 0, 10000, 0, 10000, 5000, 0, 5000)));
+            var right = AreaDecomposer.Boundary.FromPolygons(Loops(L(10000, 0, 20000, 0, 20000, 5000, 10000, 5000)));
+            double[][] across = Seg(-500, 2000, 20500, 2000);
+            Check("shared line: left split", 2, AreaDecomposer.SplitIntoZones(left, new[] { across }).Zones.Count);
+            Check("shared line: right split", 2, AreaDecomposer.SplitIntoZones(right, new[] { across }).Zones.Count);
+
+            // Two crossing lines: four zones that still cover the rectangle.
+            var square = AreaDecomposer.Boundary.FromPolygons(Loops(L(0, 0, 8000, 0, 8000, 8000, 0, 8000)));
+            var cross = AreaDecomposer.DecomposeZones(square, new[] { Seg(-100, 3000, 8100, 3000), Seg(5000, -100, 5000, 8100) }, 1, "horizontal");
+            Check("cross: four zones", 4, cross.ZoneRotationsDeg.Count);
+            Check("cross: 4R", "4R0T", Shapes(cross));
+            Check("cross: covers", true, AreaDecomposer.CheckCoverage(square.Chords, cross.Pieces).Ok);
+
+            // Arc: a line clear of the arc splits normally; a line touching it is reported and not used.
+            var bulge = new AreaDecomposer.Boundary();
+            bulge.Loops.Add(new List<AreaDecomposer.Edge>
+            {
+                new AreaDecomposer.Edge { Start = new[] { 0.0, 0 }, End = new[] { 10000.0, 0 } },
+                new AreaDecomposer.Edge { Start = new[] { 10000.0, 0 }, End = new[] { 10000.0, 6000 }, Center = new[] { 10000.0, 3000 }, Sweep = Math.PI },
+                new AreaDecomposer.Edge { Start = new[] { 10000.0, 6000 }, End = new[] { 0.0, 6000 } },
+                new AreaDecomposer.Edge { Start = new[] { 0.0, 6000 }, End = new[] { 0.0, 0 } },
+            });
+            var clear = AreaDecomposer.DecomposeZones(bulge, new[] { Seg(5000, -100, 5000, 6100) }, 1, "horizontal");
+            Check("arc clear: no error", null, clear.Error);
+            Check("arc clear: two zones", 2, clear.ZoneRotationsDeg.Count);
+            Check("arc clear: one segment", 1, clear.Pieces.Count(p => p.IsSegment));
+            Check("arc clear: total equals area", true,
+                Math.Abs((double)AreaDecomposer.BuildFormula(clear.Pieces, 3, 2).TotalM2 - bulge.NetAreaM2) < 0.02);
+            var hitArc = AreaDecomposer.SplitIntoZones(bulge, new[] { Seg(-100, 3000, 14000, 3000) });
+            Check("arc touched: not used", 1, hitArc.Zones.Count);
+            Check("arc touched: warned", true, hitArc.Warnings.Count == 1 && hitArc.Warnings[0].Contains("圓弧"));
+
+            // Hole: a line clear of the courtyard keeps it inside its zone; a line through it is reported.
+            var ring = AreaDecomposer.Boundary.FromPolygons(Loops(L(0, 0, 12000, 0, 12000, 9000, 0, 9000), L(7000, 3000, 10000, 3000, 10000, 6000, 7000, 6000)));
+            var besideHole = AreaDecomposer.DecomposeZones(ring, new[] { Seg(5000, -100, 5000, 9100) }, 1, "horizontal");
+            Check("hole clear: no error", null, besideHole.Error);
+            Check("hole clear: covers", true, AreaDecomposer.CheckCoverage(ring.Chords, besideHole.Pieces).Ok);
+            var throughHole = AreaDecomposer.SplitIntoZones(ring, new[] { Seg(8000, -100, 8000, 9100) });
+            Check("hole touched: not used", 1, throughHole.Zones.Count);
+            Check("hole touched: warned", true, throughHole.Warnings.Count == 1 && throughHole.Warnings[0].Contains("內環"));
         }
 
         private static Piece Rect(double x0, double y0, double x1, double y1) => new Piece
