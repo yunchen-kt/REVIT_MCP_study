@@ -290,7 +290,7 @@ namespace RevitMCP.Core
             int numberWriteCount = writes.Count;
             writes = formulaWrites.Concat(writes).ToList();
             string planId = AreaFormulaPlan.Id(
-                new[] { view.UniqueId, lineStyleName, textTypeName, numberParameter, textHeightMm.ToString("F1", CultureInfo.InvariantCulture) }
+                new[] { view.UniqueId, lineStyleName, textTypeName, numberParameter, textHeightMm.ToString("F1", CultureInfo.InvariantCulture), request.ZoneKey }
                 .Concat(dimensions ? new[] { (componentNumbers ? "cmp" : textNumbers ? "txt" : "dim") + view.Scale } : new string[0])
                 .Concat(redraw.SelectMany(d => new[] { d.Area.UniqueId, d.Fingerprint }
                     .Concat(d.Labels.Where(l => l != null).SelectMany(l => l.Center).Select(v => Math.Round(v).ToString("F0", CultureInfo.InvariantCulture)))))
@@ -318,6 +318,7 @@ namespace RevitMCP.Core
 
             var warnings = new List<string>();
             if (componentFallbackNote != null) warnings.Add(componentFallbackNote);
+            warnings.AddRange(request.ZoneLineNotes());
             if (view.GetCategoryHidden(new ElementId(BuiltInCategory.OST_Lines)) || (lineStyle != null && view.GetCategoryHidden(lineStyle.Id)))
                 warnings.Add("此視圖隱藏了線條類別，切線畫了也看不到。");
             if (view.GetCategoryHidden(new ElementId(BuiltInCategory.OST_TextNotes))) warnings.Add("此視圖隱藏了文字註解，編號畫了也看不到。");

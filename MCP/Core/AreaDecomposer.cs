@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
@@ -134,6 +134,8 @@ namespace RevitMCP.Core
             public string Error;
             /// <summary>分區時被忽略的分區線與原因；不影響結果是否成立。</summary>
             public List<string> Warnings = new List<string>();
+            /// <summary>這個 Area 用上的分區線，與有一端停在這個 Area 內而沒用上的分區線（皆為呼叫端給的名稱）。</summary>
+            public List<string> UsedZoneLines = new List<string>(), DanglingZoneLines = new List<string>();
             /// <summary>分區後每一區各自的切塊方向（度），依計算式中的分區順序；沒有分區時為空。</summary>
             public List<double> ZoneRotationsDeg = new List<double>();
         }
@@ -146,6 +148,11 @@ namespace RevitMCP.Core
             public List<string> Warnings = new List<string>();
             /// <summary>實際用來切分的分區線（輸入順序的索引，從 0 起）。</summary>
             public List<int> UsedLines = new List<int>();
+            /// <summary>
+            /// 有一端停在這個 Area 內、沒有切穿的分區線（索引）。不列進 Warnings：畫過頭伸進隔壁 Area 的線頭也長這樣，
+            /// 要看整張視圖「這條線有沒有在任何 Area 用上」才知道是不是真的沒畫到（由呼叫端判斷）。
+            /// </summary>
+            public List<int> Dangling = new List<int>();
         }
 
         /// <summary>分區線端點離 Area 邊界在這個距離內，視為碰到邊界（mm）。</summary>
@@ -235,13 +242,15 @@ namespace RevitMCP.Core
         /// 塊的順序：各區的一般塊依分區順序（區的最高點由上到下、同高由左到右）排列，之後才是相加與相減的弓形。
         /// 沒有可用的分區線時，結果與 Decompose 相同（另附被忽略的分區線警告）。
         /// </summary>
-        internal static Decomposition DecomposeZones(Boundary boundary, IList<double[][]> lines, double snapMm, string cutStyle = "horizontal")
+        internal static Decomposition DecomposeZones(Boundary boundary, IList<double[][]> lines, double snapMm, string cutStyle = "horizontal", IList<string> labels = null)
         {
-            ZoneSplit split = SplitIntoZones(boundary, lines);
+            ZoneSplit split = SplitIntoZones(boundary, lines, labels);
+            Func<int, string> name = k => labels != null && k < labels.Count ? labels[k] : $"第 {k + 1} 條分區線";
             if (split.Zones.Count <= 1)
             {
                 Decomposition single = Decompose(boundary, snapMm, cutStyle);
                 single.Warnings.AddRange(split.Warnings);
+                single.DanglingZoneLines.AddRange(split.Dangling.Select(name));
                 return single;
             }
 
@@ -251,6 +260,8 @@ namespace RevitMCP.Core
                 .ThenBy(z => Math.Round(z.Outline.Min(v => v[0]), 3))
                 .ToList();
             var result = new Decomposition { Warnings = split.Warnings };
+            result.UsedZoneLines.AddRange(split.UsedLines.Select(name));
+            result.DanglingZoneLines.AddRange(split.Dangling.Select(name));
             var flat = new List<Piece>();
             var added = new List<Piece>();
             var subtracted = new List<Piece>();
@@ -288,10 +299,10 @@ namespace RevitMCP.Core
         /// <summary>
         /// 用分區線（每條 [起點, 終點]，mm）把 Area 切成幾區。只用「整條穿過 Area」的線；
         /// 以下情形這條線在這個 Area 不使用，原因列在 Warnings：
-        /// 有一端停在 Area 內（沒切穿）、碰到圓弧、碰到內環。完全在 Area 外或沿著邊界的線直接略過，不警告。
-        /// 端點離邊界 ZoneLineReachMm 以內視為碰到。內環整個歸入包含它的那一區。
+        /// 碰到圓弧、碰到內環；有一端停在 Area 內（沒切穿）的另列在 Dangling，不算警告。完全在 Area 外或沿著邊界的線直接略過。
+        /// 端點離邊界 ZoneLineReachMm 以內視為碰到。內環整個歸入包含它的那一區。labels 是警告裡稱呼每條線的名稱（例如元素 ID）。
         /// </summary>
-        internal static ZoneSplit SplitIntoZones(Boundary boundary, IList<double[][]> lines)
+        internal static ZoneSplit SplitIntoZones(Boundary boundary, IList<double[][]> lines, IList<string> labels = null)
         {
             var result = new ZoneSplit();
             int outer = Enumerable.Range(0, boundary.Loops.Count).OrderByDescending(i => Math.Abs(SignedLoopArea(boundary.Loops[i]))).First();
@@ -302,7 +313,7 @@ namespace RevitMCP.Core
             {
                 double[][] line = Extend(lines[k], ZoneLineReachMm);
                 if (line == null) continue;
-                string label = $"第 {k + 1} 條分區線";
+                string label = labels != null && k < labels.Count ? labels[k] : $"第 {k + 1} 條分區線";
 
                 bool touchesArc = boundary.Loops.SelectMany(l => l).Any(e => e.IsArc && ArcHits(line, e).Any());
                 List<double> all = boundary.Loops.SelectMany(l => l).Where(e => !e.IsArc).SelectMany(e => LineHits(line, e)).ToList();
@@ -321,7 +332,7 @@ namespace RevitMCP.Core
                 }
                 if (inside.Any(iv => iv[0] <= 1e-12 || iv[1] >= 1 - 1e-12))
                 {
-                    result.Warnings.Add($"{label}有一端停在區域內，沒有切穿，這條線在此區域不使用。");
+                    result.Dangling.Add(k);
                     continue;
                 }
 

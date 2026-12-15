@@ -156,7 +156,8 @@ namespace RevitMCP.Tests.Decomposer
             // A line that stops inside the area is not used: the result is exactly the single-direction one.
             double[][] half = Seg(along[0][0], along[0][1], (e[0] + b[0]) / 2, (e[1] + b[1]) / 2);
             var stopped = AreaDecomposer.DecomposeZones(area, new[] { half }, 1, "horizontal");
-            Check("stops inside: one warning", 1, stopped.Warnings.Count);
+            Check("stops inside: not a per-area warning", 0, stopped.Warnings.Count);
+            Check("stops inside: reported as dangling", "第 1 條分區線", string.Join(",", stopped.DanglingZoneLines));
             Check("stops inside: same as no line", AreaDecomposer.BuildFormula(plain.Pieces, 3, 2).Text, AreaDecomposer.BuildFormula(stopped.Pieces, 3, 2).Text);
             Check("stops inside: no zones", 0, stopped.ZoneRotationsDeg.Count);
 
@@ -165,7 +166,9 @@ namespace RevitMCP.Tests.Decomposer
             double[][] shortLine = Seg(e[0] + 8 * s, e[1] - 8 * c, b[0] - 8 * s, b[1] + 8 * c);
             Check("3 mm short: still used", 2, AreaDecomposer.SplitIntoZones(area, new[] { near }).Zones.Count);
             Check("8 mm short: not used", 1, AreaDecomposer.SplitIntoZones(area, new[] { shortLine }).Zones.Count);
-            Check("8 mm short: warned", 1, AreaDecomposer.SplitIntoZones(area, new[] { shortLine }).Warnings.Count);
+            Check("8 mm short: dangling", 1, AreaDecomposer.SplitIntoZones(area, new[] { shortLine }).Dangling.Count);
+            var labelled = AreaDecomposer.DecomposeZones(area, new[] { along }, 1, "horizontal", new[] { "分區線 123" });
+            Check("labels name the used line", "分區線 123", string.Join(",", labelled.UsedZoneLines));
 
             // Outside the area, or lying on its boundary: ignored without a warning.
             var outside = AreaDecomposer.SplitIntoZones(area, new[] { Seg(-5000, -5000, -1000, -1000), Seg(-100, 0, 20100, 0) });
@@ -178,6 +181,13 @@ namespace RevitMCP.Tests.Decomposer
             double[][] across = Seg(-500, 2000, 20500, 2000);
             Check("shared line: left split", 2, AreaDecomposer.SplitIntoZones(left, new[] { across }).Zones.Count);
             Check("shared line: right split", 2, AreaDecomposer.SplitIntoZones(right, new[] { across }).Zones.Count);
+            // Drawn past the shared edge into the neighbour: used in the left Area, a dangling stub in the right one.
+            double[][] overshoot = Seg(-500, 2000, 10300, 2000);
+            var leftUse = AreaDecomposer.SplitIntoZones(left, new[] { overshoot });
+            var rightStub = AreaDecomposer.SplitIntoZones(right, new[] { overshoot });
+            Check("overshoot: left split", 2, leftUse.Zones.Count);
+            Check("overshoot: right not split", 1, rightStub.Zones.Count);
+            Check("overshoot: right stub is dangling, not a warning", "1/0", $"{rightStub.Dangling.Count}/{rightStub.Warnings.Count}");
 
             // Two crossing lines: four zones that still cover the rectangle.
             var square = AreaDecomposer.Boundary.FromPolygons(Loops(L(0, 0, 8000, 0, 8000, 8000, 0, 8000)));

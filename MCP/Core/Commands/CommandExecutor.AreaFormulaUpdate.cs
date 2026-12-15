@@ -81,7 +81,7 @@ namespace RevitMCP.Core
             }
 
             // 2. 代碼涵蓋「寫到哪裡、原本是什麼、要改成什麼」，任何一項變了就不是使用者看過的那份預覽
-            string planId = AreaFormulaPlan.Id(new[] { request.View.UniqueId, parameterName, totalParameter }
+            string planId = AreaFormulaPlan.Id(new[] { request.View.UniqueId, parameterName, totalParameter, request.ZoneKey }
                 .Concat(writes.SelectMany(w => new[] { w.Area.UniqueId, w.Parameter, w.OldText, w.NewText })));
             bool written = false;
             var unverified = new List<IdType>();
@@ -120,6 +120,7 @@ namespace RevitMCP.Core
                 FormulaParameter = parameterName,
                 TotalParameter = totalParameter,
                 CutStyle = request.CutStyle,
+                ZoneLines = new { Count = request.ZoneLineCount, Notes = request.ZoneLineNotes() },
                 ActionSummary = counts,
                 AreaCountToWrite = writes.Select(w => w.Area.Id).Distinct().Count(),
                 TotalChangeCount = totalChangeCount,

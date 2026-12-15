@@ -24,6 +24,47 @@ namespace RevitMCP.Core
         /// <summary>Revit 回報面積與邊界圍出面積的容許差（m²）。兩者都未取位，差異不該來自捨入。</summary>
         private const double AreaBoundaryToleranceM2 = 0.01;
 
+        /// <summary>
+        /// 人畫的分區線用這個線型：Area 先沿它切成幾區，每區各自找方向再切塊（domain/permit-floor-area-formula.md 10.2）。
+        /// 工具只讀不改；與工具自己畫、重畫時會換掉的「面積切塊線」分開。
+        /// </summary>
+        internal const string AreaZoneLineStyle = "面積分區線";
+
+        /// <summary>視圖中以「面積分區線」線型畫的直線（mm），附元素 ID 當名稱；不是直線的列在 notes，不使用。</summary>
+        private static List<KeyValuePair<string, double[][]>> ReadZoneLines(Document doc, View view, List<string> notes)
+        {
+            var lines = new List<KeyValuePair<string, double[][]>>();
+            foreach (CurveElement element in new FilteredElementCollector(doc, view.Id).OfClass(typeof(CurveElement)).Cast<CurveElement>()
+                .Where(e => e.ViewSpecific && e.LineStyle?.Name == AreaZoneLineStyle)
+                .OrderBy(e => e.Id.GetIdValue()))
+            {
+                string label = $"分區線 {element.Id.GetIdValue()}";
+                Line line = element.GeometryCurve as Line;
+                if (line == null)
+                {
+                    notes.Add($"{label} 不是直線，分區線只支援直線，這條不使用。");
+                    continue;
+                }
+                Func<XYZ, double[]> mm = p => new[] { p.X * FeetToMm, p.Y * FeetToMm };
+                lines.Add(new KeyValuePair<string, double[][]>(label, new[] { mm(line.GetEndPoint(0)), mm(line.GetEndPoint(1)) }));
+            }
+            return lines;
+        }
+
+        /// <summary>
+        /// 專案沒有「面積分區線」線型就建一個（需在交易內）。回傳 true 表示這次新建。
+        /// 外觀只是預設值，使用者改過不會被改回；工具只認名稱。
+        /// </summary>
+        internal static bool EnsureAreaZoneLineStyle(Document doc)
+        {
+            Category lines = Category.GetCategory(doc, BuiltInCategory.OST_Lines);
+            if (lines.SubCategories.Cast<Category>().Any(c => c.Name == AreaZoneLineStyle)) return false;
+            Category style = doc.Settings.Categories.NewSubcategory(lines, AreaZoneLineStyle);
+            style.SetLineWeight(3, GraphicsStyleType.Projection);
+            style.LineColor = new Color(0, 128, 255);
+            return true;
+        }
+
         private object CheckAreaCalculation(JObject parameters)
         {
             AreaCalculationRequest request = ReadAreaCalculationRequest(parameters);
@@ -125,6 +166,7 @@ namespace RevitMCP.Core
                 RevitTotalM2 = Math.Round(revitTotal, 4),
                 Rule = $"邊長取 {lengthDecimals} 位、每塊面積取 {request.AreaDecimals} 位後加總（四捨五入）",
                 CutStyle = request.CutStyle,
+                ZoneLines = new { Count = request.ZoneLineCount, Notes = request.ZoneLineNotes() },
                 ExistingFormulaSummary = existing?.GroupBy(e => e.Status).ToDictionary(g => g.Key, g => g.Count()),
                 ExistingFormulas = existing,
                 Groups = groupBy.Count == 0 ? null : groups.Select(g => new
@@ -215,13 +257,15 @@ namespace RevitMCP.Core
             List<Area> hidden = inScheme
                 .Where(a => a.Location != null && a.LevelId == levelId && !visible.Contains(a.Id.GetIdValue())).ToList();
 
+            var zoneNotes = new List<string>();
+            List<KeyValuePair<string, double[][]>> zoneLines = ReadZoneLines(doc, view, zoneNotes);
             var outcomes = new Dictionary<IdType, AreaCheckOutcome>();
             Func<Area, AreaCheckOutcome> check = a =>
             {
                 AreaCheckOutcome known;
                 if (!outcomes.TryGetValue(a.Id.GetIdValue(), out known))
                     outcomes[a.Id.GetIdValue()] = known =
-                        CheckOneArea(a, boundaryOptions, snapToleranceMm, narrowPieceMm, lengthDecimals, areaDecimals, cutStyle);
+                        CheckOneArea(a, boundaryOptions, snapToleranceMm, narrowPieceMm, lengthDecimals, areaDecimals, cutStyle, zoneLines);
                 return known;
             };
 
@@ -241,7 +285,12 @@ namespace RevitMCP.Core
                 Targets = targets,
                 Hidden = hidden,
                 Unplaced = unplaced,
-                Check = check
+                Check = check,
+                ZoneLineCount = zoneLines.Count,
+                ZoneNotes = zoneNotes,
+                // 預覽代碼要含分區線：預覽之後移動或增刪分區線，寫入就要被擋下
+                ZoneKey = string.Join(";", zoneLines.Select(z => z.Key + ":" + string.Join(",",
+                    z.Value.SelectMany(p => p).Select(v => Math.Round(v, 1).ToString("F1", System.Globalization.CultureInfo.InvariantCulture)))))
             };
         }
 
@@ -274,6 +323,22 @@ namespace RevitMCP.Core
             /// <summary>Hidden＝同面積計畫、同樓層，卻不在視圖中。</summary>
             public List<Area> InView, Targets, Hidden, Unplaced;
             public Func<Area, AreaCheckOutcome> Check;
+            /// <summary>視圖中可用的分區線數量、不能用的原因（整張視圖層級），以及要放進預覽代碼的分區線內容。</summary>
+            public int ZoneLineCount;
+            public List<string> ZoneNotes;
+            public string ZoneKey;
+
+            /// <summary>
+            /// 分區線的整張視圖提醒：不是直線的，以及有一端停在某個 Area 內、卻沒有在任何 Area 用上的（真的沒畫到）。
+            /// 只在某個 Area 用上、伸進隔壁 Area 的線頭不提醒，那是畫過頭。圓弧、內環的提醒在各 Area 的 Warnings。
+            /// </summary>
+            public List<string> ZoneLineNotes()
+            {
+                List<AreaCheckOutcome> all = InView.Select(Check).ToList();
+                var used = new HashSet<string>(all.SelectMany(o => o.UsedZoneLines));
+                return ZoneNotes.Concat(all.SelectMany(o => o.DanglingZoneLines).Distinct().Where(l => !used.Contains(l))
+                    .Select(l => $"{l} 有一端停在面積內，沒有切穿任何面積，這條不使用。")).ToList();
+            }
 
             public string ScopeOf(Area area) => FormulaScope.Count == 0
                 ? area.Id.GetIdValue().ToString()
@@ -294,6 +359,7 @@ namespace RevitMCP.Core
             public List<AreaDecomposer.Piece> Pieces = new List<AreaDecomposer.Piece>();
             public AreaDecomposer.FormulaResult Formula;
             public List<string> Errors = new List<string>(), Warnings = new List<string>();
+            public List<string> UsedZoneLines = new List<string>(), DanglingZoneLines = new List<string>();
         }
 
         /// <summary>一條既有計算式的核對結果。欄位名稱直接成為回傳 JSON 的鍵。</summary>
@@ -319,7 +385,7 @@ namespace RevitMCP.Core
         }
 
         private static AreaCheckOutcome CheckOneArea(Area area, SpatialElementBoundaryOptions options, double snapMm, double narrowPieceMm,
-            int lengthDecimals, int areaDecimals, string cutStyle)
+            int lengthDecimals, int areaDecimals, string cutStyle, List<KeyValuePair<string, double[][]>> zoneLines)
         {
             var outcome = new AreaCheckOutcome
             {
@@ -334,7 +400,12 @@ namespace RevitMCP.Core
             if (Math.Abs(boundaryM2 - outcome.RevitAreaM2) > AreaBoundaryToleranceM2)
                 outcome.Errors.Add($"邊界圍出 {boundaryM2:F4} m²，與 Revit 面積 {outcome.RevitAreaM2:F4} m² 不符；請檢查 boundaryLocation 或面積規則。");
 
-            AreaDecomposer.Decomposition split = AreaDecomposer.Decompose(boundary, snapMm, cutStyle);
+            // 沒有分區線時 DecomposeZones 就是 Decompose；只用整條切穿這個 Area 的線，其餘列為提醒
+            AreaDecomposer.Decomposition split = AreaDecomposer.DecomposeZones(boundary, zoneLines.Select(z => z.Value).ToList(), snapMm, cutStyle,
+                zoneLines.Select(z => z.Key).ToList());
+            outcome.Warnings.AddRange(split.Warnings);
+            outcome.UsedZoneLines = split.UsedZoneLines;
+            outcome.DanglingZoneLines = split.DanglingZoneLines;
             if (split.Error != null)
             {
                 outcome.Errors.Add(split.Error);
